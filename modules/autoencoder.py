@@ -39,12 +39,15 @@ class SpecProcessor(nn.Module):
         )
 
     def forward(self, wav: torch.Tensor) -> torch.Tensor:
-        """wav: (B, T_samples) -> (B, idim, T_frames)"""
-        mel = torch.log(self.mel(wav).clamp_min(1e-5))
-        if not self.cfg.use_linear_spec:
-            return mel
-        lin = torch.log(self.spec(wav).clamp_min(1e-5))
-        return torch.cat([mel, lin], dim=1)
+        """wav: (B, T_samples) -> (B, idim, T_frames). Always computed in fp32, even
+        under bf16 autocast (cuFFT has no bf16 kernels)."""
+        with torch.autocast(device_type=wav.device.type, enabled=False):
+            wav = wav.float()
+            mel = torch.log(self.mel(wav).clamp_min(1e-5))
+            if not self.cfg.use_linear_spec:
+                return mel
+            lin = torch.log(self.spec(wav).clamp_min(1e-5))
+            return torch.cat([mel, lin], dim=1)
 
 
 class LatentEncoder(nn.Module):

@@ -16,7 +16,10 @@ AVAILABLE_LANGS = [
     "sl", "sv", "tr", "uk", "vi", "na", "ur",
 ]
 
-_PUNCT_END = re.compile(r"[.!?;:,'\"')\]}…。」』】〉》›»]$")
+# sentence-final punctuation; a text not ending in one gets "." appended. Includes the
+# Urdu/Arabic full stop, question mark and comma so Urdu text isn't given a stray Latin
+# "." after its own "۔".
+_PUNCT_END = re.compile(r"[.!?;:,'\"')\]}…。」』】〉》›»۔؟،؛]$")
 
 
 def normalize_text(text: str, lang: str) -> str:

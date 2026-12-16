@@ -30,6 +30,15 @@ from training.losses import (
 )
 from training.modules.autoencoder import SpeechAutoencoder
 from training.modules.discriminators import MultiPeriodDiscriminator, MultiResolutionDiscriminator
+from training.train_utils import (
+    TrainLogger,
+    already_finished,
+    atomic_save,
+    autocast,
+    prune_checkpoints,
+    resolve_resume,
+    setup_torch,
+)
 
 
 def parse_args():
@@ -48,7 +57,15 @@ def parse_args():
     p.add_argument("--log_every", type=int, default=50)
     p.add_argument("--ckpt_every", type=int, default=5000)
     p.add_argument("--num_workers", type=int, default=4)
-    p.add_argument("--resume", default=None, help="full training-state checkpoint to continue an interrupted run")
+    p.add_argument(
+        "--resume",
+        default=None,
+        help="full training-state checkpoint to continue an interrupted run, or 'auto' to pick the newest "
+        "ckpt_<step>.pt in --out_dir (fresh start if there is none; skips the stage if ckpt_final.pt exists)",
+    )
+    p.add_argument("--keep_last", type=int, default=3, help="keep only the newest N ckpt_<step>.pt (0 = keep all)")
+    p.add_argument("--precision", choices=["fp32", "bf16"], default="fp32", help="bf16 autocast for G/D forward passes")
+    p.add_argument("--seed", type=int, default=None)
     p.add_argument(
         "--init_ckpt",
         default=None,
@@ -72,7 +89,7 @@ def parse_args():
 
 
 def save_ckpt(path, step, generator, mpd, mrd, opt_g, opt_d):
-    torch.save(
+    atomic_save(
         {
             "step": step,
             "generator": generator.state_dict(),
@@ -90,6 +107,11 @@ def main():
     device = torch.device(args.device)
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
+    if already_finished(args.resume, out_dir):
+        print(f"{out_dir}/ckpt_final.pt exists; stage 1 already finished, skipping.")
+        return
+    args.resume = resolve_resume(args.resume, out_dir)
+    setup_torch(args.seed, cudnn_benchmark=True)  # fixed-length crops: autotuning pays off
 
     cfg = load_model_config(args.config)
     segment_samples = int(round(args.segment_seconds * cfg.ae.sample_rate / cfg.ae.hop_length)) * cfg.ae.hop_length
@@ -103,6 +125,7 @@ def main():
         collate_fn=autoencoder_collate,
         drop_last=True,
         persistent_workers=args.num_workers > 0,
+        pin_memory=device.type == "cuda",
     )
 
     generator = SpeechAutoencoder(cfg.ae).to(device)
@@ -112,6 +135,7 @@ def main():
 
     step = 0
     if args.resume:
+        print(f"resuming from {args.resume}")
         ckpt = torch.load(args.resume, map_location=device)
         generator.load_state_dict(ckpt["generator"])
         mpd.load_state_dict(ckpt["mpd"])
@@ -144,55 +168,71 @@ def main():
             yield from loader
 
     data_iter = infinite(loader)
-    generator.train()
-    mpd.train()
-    mrd.train()
+
+    def set_train_mode():
+        generator.train()
+        if args.freeze_decoder:
+            # a frozen decoder must also keep its BatchNorm running stats frozen: in train
+            # mode out_bn would normalize with batch statistics and keep overwriting the
+            # pretrained running_mean/var, silently drifting the ported decoder.
+            generator.decoder.eval()
+        mpd.train()
+        mrd.train()
+
+    set_train_mode()
+    logger = TrainLogger(out_dir, "stage1-autoencoder", args.iters, step)
 
     while step < args.iters:
-        wav = next(data_iter).to(device)
-        recon, _latent = generator(wav)
+        wav = next(data_iter).to(device, non_blocking=True)
+        with autocast(device, args.precision):
+            recon, _latent = generator(wav)
+        recon = recon.float()
         min_len = min(wav.shape[-1], recon.shape[-1])
         wav, recon = wav[..., :min_len], recon[..., :min_len]
 
         # --- discriminator step ---
-        with torch.no_grad():
-            recon_detached = recon
-        mpd_real, _ = mpd(wav)
-        mpd_fake, _ = mpd(recon_detached.detach())
-        mrd_real, _ = mrd(wav)
-        mrd_fake, _ = mrd(recon_detached.detach())
-        loss_d = discriminator_lsgan_loss(mpd_real, mpd_fake) + discriminator_lsgan_loss(mrd_real, mrd_fake)
+        with autocast(device, args.precision):
+            mpd_real, _ = mpd(wav)
+            mpd_fake, _ = mpd(recon.detach())
+            mrd_real, _ = mrd(wav)
+            mrd_fake, _ = mrd(recon.detach())
+            loss_d = discriminator_lsgan_loss(mpd_real, mpd_fake) + discriminator_lsgan_loss(mrd_real, mrd_fake)
 
         opt_d.zero_grad(set_to_none=True)
         loss_d.backward()
         opt_d.step()
 
         # --- generator step ---
-        mpd_real, mpd_real_feats = mpd(wav)
-        mpd_fake, mpd_fake_feats = mpd(recon)
-        mrd_real, mrd_real_feats = mrd(wav)
-        mrd_fake, mrd_fake_feats = mrd(recon)
+        with autocast(device, args.precision):
+            mpd_real, mpd_real_feats = mpd(wav)
+            mpd_fake, mpd_fake_feats = mpd(recon)
+            mrd_real, mrd_real_feats = mrd(wav)
+            mrd_fake, mrd_fake_feats = mrd(recon)
 
-        loss_recon = mel_loss_fn(recon, wav)
-        loss_adv = generator_lsgan_loss(mpd_fake) + generator_lsgan_loss(mrd_fake)
-        loss_fm = feature_matching_loss(mpd_real_feats, mpd_fake_feats) + feature_matching_loss(
-            mrd_real_feats, mrd_fake_feats
-        )
-        loss_g = args.lambda_recon * loss_recon + args.lambda_adv * loss_adv + args.lambda_fm * loss_fm
+            loss_recon = mel_loss_fn(recon, wav)
+            loss_adv = generator_lsgan_loss(mpd_fake) + generator_lsgan_loss(mrd_fake)
+            loss_fm = feature_matching_loss(mpd_real_feats, mpd_fake_feats) + feature_matching_loss(
+                mrd_real_feats, mrd_fake_feats
+            )
+            loss_g = args.lambda_recon * loss_recon + args.lambda_adv * loss_adv + args.lambda_fm * loss_fm
 
         opt_g.zero_grad(set_to_none=True)
         loss_g.backward()
         opt_g.step()
 
         if step % args.log_every == 0:
-            print(
-                f"step {step} | G {loss_g.item():.4f} (recon {loss_recon.item():.4f} "
-                f"adv {loss_adv.item():.4f} fm {loss_fm.item():.4f}) | D {loss_d.item():.4f}"
+            logger.log(
+                step,
+                G=loss_g.item(),
+                recon=loss_recon.item(),
+                adv=loss_adv.item(),
+                fm=loss_fm.item(),
+                D=loss_d.item(),
             )
-        if step > 0 and step % args.ckpt_every == 0:
-            save_ckpt(out_dir / f"ckpt_{step}.pt", step, generator, mpd, mrd, opt_g, opt_d)
-
         step += 1
+        if step % args.ckpt_every == 0:
+            save_ckpt(out_dir / f"ckpt_{step}.pt", step, generator, mpd, mrd, opt_g, opt_d)
+            prune_checkpoints(out_dir, args.keep_last)
 
     print(f"Refitting latent_mean/std over {args.calibrate_batches} batches before saving ckpt_final.pt...")
     generator.eval()
@@ -204,6 +244,8 @@ def main():
     generator.fit_latent_stats(calib_latents)
 
     save_ckpt(out_dir / "ckpt_final.pt", step, generator, mpd, mrd, opt_g, opt_d)
+    logger.write_status(f"[stage1-autoencoder] finished at step {step}; wrote ckpt_final.pt")
+    print(f"wrote {out_dir / 'ckpt_final.pt'}")
 
 
 if __name__ == "__main__":

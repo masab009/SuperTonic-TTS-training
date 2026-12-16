@@ -23,16 +23,24 @@ import json
 from pathlib import Path
 
 import torch
-from torch.utils.data import DataLoader
 
 from training.ckpt_utils import load_state_dict_grow_vocab
 from training.config import load_model_config
-from training.datasets import TextAudioDataset, load_filelist, text_audio_collate
+from training.datasets import TextAudioDataset, build_text_audio_loader, load_filelist
 from training.latent_utils import normalize_and_compress, sample_reference_crop
 from training.modules.autoencoder import SpeechAutoencoder
 from training.modules.layers import sequence_mask
 from training.modules.text_to_latent import TextToLatentModel, flow_matching_loss
 from training.text import CharTokenizer
+from training.train_utils import (
+    TrainLogger,
+    already_finished,
+    atomic_save,
+    autocast,
+    prune_checkpoints,
+    resolve_resume,
+    setup_torch,
+)
 
 
 def parse_args():
@@ -58,7 +66,22 @@ def parse_args():
     p.add_argument("--log_every", type=int, default=50)
     p.add_argument("--ckpt_every", type=int, default=5000)
     p.add_argument("--num_workers", type=int, default=4)
-    p.add_argument("--resume", default=None, help="full training-state checkpoint to continue an interrupted run")
+    p.add_argument(
+        "--resume",
+        default=None,
+        help="full training-state checkpoint to continue an interrupted run, or 'auto' to pick the newest "
+        "ckpt_<step>.pt in --out_dir (fresh start if there is none; skips the stage if ckpt_final.pt exists)",
+    )
+    p.add_argument(
+        "--max_batch_seconds",
+        type=float,
+        default=None,
+        help="length-bucketed batching: pack each batch up to this many seconds of padded audio "
+        "(batch size then varies per step, capped by --batch_size). Default: fixed --batch_size random batches.",
+    )
+    p.add_argument("--keep_last", type=int, default=3, help="keep only the newest N ckpt_<step>.pt (0 = keep all)")
+    p.add_argument("--precision", choices=["fp32", "bf16"], default="fp32", help="bf16 autocast for the trained model")
+    p.add_argument("--seed", type=int, default=None)
     p.add_argument(
         "--init_ckpt",
         default=None,
@@ -93,6 +116,11 @@ def main():
     device = torch.device(args.device)
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
+    if already_finished(args.resume, out_dir):
+        print(f"{out_dir}/ckpt_final.pt exists; stage2-text-to-latent already finished, skipping.")
+        return
+    args.resume = resolve_resume(args.resume, out_dir)
+    setup_torch(args.seed)
 
     cfg = load_model_config(args.config)
     tokenizer = build_tokenizer(args)
@@ -106,15 +134,7 @@ def main():
         p.requires_grad_(False)
 
     dataset = TextAudioDataset(args.filelist, args.root_dir, tokenizer, cfg.ae.sample_rate, args.max_audio_seconds)
-    loader = DataLoader(
-        dataset,
-        batch_size=args.batch_size,
-        shuffle=True,
-        num_workers=args.num_workers,
-        collate_fn=text_audio_collate,
-        drop_last=True,
-        persistent_workers=args.num_workers > 0,
-    )
+    loader = build_text_audio_loader(dataset, args, device)
 
     model = TextToLatentModel(cfg.ttl, tokenizer.vocab_size).to(device)
     opt = torch.optim.AdamW(model.parameters(), lr=args.lr)
@@ -130,6 +150,7 @@ def main():
 
     step = 0
     if args.resume:
+        print(f"resuming from {args.resume}")
         ckpt = torch.load(args.resume, map_location=device)
         model.load_state_dict(ckpt["model"])
         opt.load_state_dict(ckpt["opt"])
@@ -149,6 +170,7 @@ def main():
             print("Calibration done. mean/std shape:", ae.latent_mean.shape)
 
     model.train()
+    logger = TrainLogger(out_dir, "stage2-text-to-latent", args.iters, step)
     while step < args.iters:
         wav, wav_lengths, text_padded, text_lengths = next(data_iter)
         text_padded = text_padded.to(device)
@@ -160,37 +182,48 @@ def main():
         latent_mask = sequence_mask(z_lengths, z1.shape[-1])
         ref_latent, ref_mask, ref_time_mask = sample_reference_crop(z1, z_lengths, frame_rate)
 
-        loss = flow_matching_loss(
-            model,
-            z1,
-            latent_mask,
-            text_padded,
-            text_mask,
-            ref_latent,
-            ref_mask,
-            ref_time_mask,
-            n_expand=cfg.ttl.n_batch_expand,
-        )
+        with autocast(device, args.precision):
+            loss = flow_matching_loss(
+                model,
+                z1,
+                latent_mask,
+                text_padded,
+                text_mask,
+                ref_latent,
+                ref_mask,
+                ref_time_mask,
+                n_expand=cfg.ttl.n_batch_expand,
+            )
 
         opt.zero_grad(set_to_none=True)
         loss.backward()
-        torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+        grad_norm = torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
         opt.step()
         sched.step()
 
         if step % args.log_every == 0:
-            print(f"step {step} | loss {loss.item():.4f} | lr {sched.get_last_lr()[0]:.2e}")
-        if step > 0 and step % args.ckpt_every == 0:
-            torch.save(
+            logger.log(
+                step,
+                loss=loss.item(),
+                grad_norm=float(grad_norm),
+                lr=sched.get_last_lr()[0],
+                batch=int(wav.shape[0]),
+                audio_s=round(float(wav_lengths.sum()) / cfg.ae.sample_rate, 1),
+            )
+        step += 1
+        if step % args.ckpt_every == 0:
+            atomic_save(
                 {"step": step, "model": model.state_dict(), "opt": opt.state_dict(), "sched": sched.state_dict()},
                 out_dir / f"ckpt_{step}.pt",
             )
-        step += 1
+            prune_checkpoints(out_dir, args.keep_last)
 
-    torch.save(
+    atomic_save(
         {"step": step, "model": model.state_dict(), "opt": opt.state_dict(), "sched": sched.state_dict()},
         out_dir / "ckpt_final.pt",
     )
+    logger.write_status(f"[stage2-text-to-latent] finished at step {step}; wrote ckpt_final.pt")
+    print(f"wrote {out_dir / 'ckpt_final.pt'}")
 
 
 if __name__ == "__main__":

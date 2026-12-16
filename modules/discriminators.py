@@ -70,11 +70,13 @@ class ResolutionDiscriminator(nn.Module):
         self.out_conv = weight_norm(nn.Conv2d(16, 1, (3, 3), 1, padding=(1, 1)))
 
     def spectrogram(self, x: torch.Tensor) -> torch.Tensor:
-        window = torch.hann_window(self.win_length, device=x.device)
-        spec = torch.stft(
-            x, self.n_fft, self.hop_length, self.win_length, window=window, center=True, return_complex=True
-        )
-        return torch.log(spec.abs().clamp_min(1e-5))
+        with torch.autocast(device_type=x.device.type, enabled=False):
+            x = x.float()
+            window = torch.hann_window(self.win_length, device=x.device)
+            spec = torch.stft(
+                x, self.n_fft, self.hop_length, self.win_length, window=window, center=True, return_complex=True
+            )
+            return torch.log(spec.abs().clamp_min(1e-5))
 
     def forward(self, x: torch.Tensor):
         x = self.spectrogram(x).unsqueeze(1)  # (B, 1, F, T)

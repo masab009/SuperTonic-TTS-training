@@ -29,17 +29,67 @@ full reimplementation trained from scratch.
 Stage 1 must finish first: stages 2 and 3 freeze the trained speech-autoencoder
 *encoder* and use it on the fly to turn training audio into target latents.
 
+## Running the whole pipeline (locally or on Colab)
+
+`scripts/train_pipeline.sh` runs every step below in order, with each stage resumable and
+idempotent: a re-run continues from the stage's newest checkpoint (`--resume auto`) and a
+stage whose `ckpt_final.pt` exists is skipped. Run it from the directory that contains
+`training/`:
+
+```bash
+bash training/scripts/train_pipeline.sh all          # MODE=finetune (default) or MODE=scratch
+bash training/scripts/train_pipeline.sh stage2 eval  # or any list of stages
+bash training/scripts/train_pipeline.sh status
+```
+
+Stages: `data` (download + export a Hugging Face dataset, default
+[kaab4321/UrduTTS](https://huggingface.co/datasets/kaab4321/UrduTTS)), `model` + `port`
+(finetune only: fetch Supertone/supertonic-3 and port its weights), `tokenizer`, `stage1`,
+`recon`, `stage2`, `eval`, `stage3`, `synth`, `status`. Every path, step count and batch
+setting is an environment variable with a default; see the top of the script.
+
+**Colab:** `colab/SuperTonic_TTS_Colab.ipynb` drives the same script. It mounts Google Drive,
+takes the code from the newest `code/supertonic_training*.tar.gz` under its `DRIVE_ROOT` (or a
+GitHub clone), exports the dataset to the runtime's local disk, writes checkpoints, logs and
+samples to `DRIVE_ROOT/runs`, and sizes batches to the GPU it gets. After a disconnect, *Run
+all* picks up where training stopped. Each run directory also gets `progress.txt` (latest
+status line) and `train_log.jsonl`, so a run can be watched from Drive alone.
+
 ### Data format
 
 A pipe-delimited filelist, one utterance per line:
 
 ```
-relative/path/to/audio.wav|transcript text|en
+relative/path/to/audio.wav|transcript text|en|4.250
 ```
 
-`lang` is optional (defaults to `en`); any of the 31 codes in `training/text.py`
+`lang` is optional (defaults to `en`); any of the codes in `training/text.py`
 (`AVAILABLE_LANGS`) works — it's wrapped around the text as `<lang>...</lang>`,
-matching the released model's raw-character, G2P-free input scheme.
+matching the released model's raw-character, G2P-free input scheme. The last column
+(clip duration in seconds) is optional too; `prepare_data.py` writes it so the
+length-bucketed batching (`--max_batch_seconds`) doesn't have to read every file header.
+
+`prepare_data.py` builds this layout from any Hugging Face audio dataset (Arrow shards
+written by `save_to_disk`, or Parquet) or local shard files: audio already at 44.1 kHz mono
+16-bit is copied byte-for-byte, anything else is resampled, and clips outside
+`[--min_seconds, --max_seconds]` are dropped rather than truncated.
+
+```bash
+python -m training.prepare_data --hf_repo kaab4321/UrduTTS --hf_pattern "train/*.arrow" \
+  --text_column transcription --lang ur --out_dir data/urdutts --name train --max_seconds 15
+```
+
+### Training-loop options shared by all three scripts
+
+- `--resume auto`: continue from the newest `ckpt_<step>.pt` in `--out_dir`, or start fresh;
+  skip the stage if `ckpt_final.pt` is already there.
+- `--keep_last N`: keep only the newest N step checkpoints (default 3; `ckpt_final.pt` is never pruned).
+  Checkpoints are written to a `.tmp` file and renamed, so a dead runtime never leaves a truncated one.
+- `--precision bf16`: bf16 autocast (A100/L4/H100). Spectrogram/STFT code always runs in fp32.
+  TF32 matmuls are on in every case.
+- `--max_batch_seconds S` (stages 2/3): length-bucketed batches holding up to S seconds of padded
+  audio each, capped at `--batch_size` clips. With mean-5.7 s clips and a 15 s maximum, random
+  fixed-size batches spend most of each step on padding.
 
 ### Quickstart (training a fresh model from scratch)
 
@@ -71,16 +121,15 @@ the walkthrough below uses `--config` only to stay at the released scale.
 ## End-to-end walkthrough: training a voice from scratch on your own data
 
 Practical guide for training a usable single-speaker voice from scratch on a few hours of
-audio, distilled from a real Urdu run. The repo-root script `train_urdu_from_scratch.sh`
-wraps every command here — edit the paths and `STAGE*_STEPS` at its top, then:
+audio, distilled from a real Urdu run. `scripts/train_pipeline.sh` with `MODE=scratch` wraps
+every command here; point it at your own filelists with `DATA_DIR` (containing `train.txt`
+and `eval.txt`) and skip its `data` stage:
 
 ```bash
-./train_urdu_from_scratch.sh clean    # (optional) delete old checkpoints
-./train_urdu_from_scratch.sh stage1   # autoencoder
+export MODE=scratch DATA_DIR=/path/to/data S1_STEPS=200000 S2_STEPS=200000
+bash training/scripts/train_pipeline.sh tokenizer stage1
 #   ...sanity-check reconstruction (see below) before spending hours downstream...
-./train_urdu_from_scratch.sh stage2   # text-to-latent
-./train_urdu_from_scratch.sh stage3   # duration predictor
-#   or run everything back-to-back:  ./train_urdu_from_scratch.sh all
+bash training/scripts/train_pipeline.sh recon stage2 eval stage3 synth
 ```
 
 ### The data flow, stage by stage
@@ -237,8 +286,12 @@ Notes:
   thousands of steps is a reasonable place to start for fine-tuning vs. the paper's
   full pretraining run, but watch your own loss curves.
 - The character vocabulary you fine-tune with must be able to represent the new
-  language's script. If it uses characters absent from `unicode_indexer.json`
-  entirely, use `CharTokenizer.extend_with_texts` to append them after the ported
+  language's script: `encode` maps unknown characters to id 0, which in the ported vocab
+  is a real character, so missing letters are silently rewritten rather than rejected.
+  For Urdu, ڈ ڑ ں ژ ۃ, the full stop ۔ and the digits ۰-۹ are all absent from
+  `unicode_indexer.json`. Run `python -m training.extend_tokenizer --base
+  runs/ported/tokenizer.json --filelist data/train.txt --out runs/ported/tokenizer_ur.json`
+  (the pipeline's `tokenizer` stage does this), which uses `CharTokenizer.extend_with_texts` to append them after the ported
   tokenizer's existing ids (keeping every known character's pretrained embedding row
   aligned), save the result, and pass it as `--tokenizer` to stages 2 and 3.
   `train_text_to_latent.py`/`train_duration_predictor.py`'s `--init_ckpt` loading
@@ -334,7 +387,12 @@ training/
   train_autoencoder.py
   train_text_to_latent.py
   train_duration_predictor.py
+  train_utils.py                resume/atomic-save/prune helpers, bf16 autocast, progress logging
+  prepare_data.py               Hugging Face / local shards -> wavs + filelist with durations
+  extend_tokenizer.py           make a (ported) tokenizer cover every character in a corpus
   port_onnx_weights.py          recover pretrained weights from the public ONNX release
+  scripts/train_pipeline.sh     all stages end to end, resumable (MODE=finetune|scratch)
+  colab/SuperTonic_TTS_Colab.ipynb   Colab driver for the pipeline script
   tests/                        pytest unit tests (see "Testing")
 ```
 

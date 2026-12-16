@@ -31,12 +31,14 @@ class MultiResolutionMelLoss(torch.nn.Module):
         )
 
     def forward(self, x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
-        loss = 0.0
-        for t in self.transforms:
-            mx = torch.log(t(x).clamp_min(1e-5))
-            my = torch.log(t(y).clamp_min(1e-5))
-            loss = loss + F.l1_loss(mx, my)
-        return loss / len(self.transforms)
+        with torch.autocast(device_type=x.device.type, enabled=False):
+            x, y = x.float(), y.float()
+            loss = 0.0
+            for t in self.transforms:
+                mx = torch.log(t(x).clamp_min(1e-5))
+                my = torch.log(t(y).clamp_min(1e-5))
+                loss = loss + F.l1_loss(mx, my)
+            return loss / len(self.transforms)
 
 
 def discriminator_lsgan_loss(real_outs: list[torch.Tensor], fake_outs: list[torch.Tensor]) -> torch.Tensor:
