@@ -1,4 +1,4 @@
-from training.text import AVAILABLE_LANGS, CharTokenizer, normalize_text
+from training.text import AVAILABLE_LANGS, CharTokenizer, normalize_text, split_phrases
 
 
 def test_normalize_text_wraps_with_lang_tag_and_terminal_punct():
@@ -72,3 +72,41 @@ def test_extend_with_texts_no_new_chars_is_noop_on_ids():
     base = CharTokenizer.build_from_texts(["hello"], ["en"])
     extended = base.extend_with_texts(["hello"], ["en"])
     assert extended.char2id == base.char2id
+
+
+URDU = [
+    "آج صبح آسمان پر گہرے بادل تھے اور ٹھنڈی ہوا چل رہی تھی",
+    "راستے میں ایک پرانا دوست ملا جس نے مجھے چائے پر بلایا",
+    "اور ہم دیر تک پرانے دنوں کی باتیں کرتے رہے",
+]
+
+
+def test_split_phrases_leaves_short_text_whole():
+    assert split_phrases(URDU[0]) == [URDU[0]]
+
+
+def test_split_phrases_breaks_at_punctuation_and_line_breaks_and_drops_the_punctuation():
+    assert split_phrases("، ".join(URDU) + "۔") == URDU
+    assert split_phrases("\n".join(URDU)) == URDU
+    assert split_phrases("؟".join(URDU)) == URDU  # Urdu marks are often typed without a space after them
+
+
+def test_split_phrases_cuts_unpunctuated_text_between_words_into_similar_lengths():
+    text = " ".join(URDU * 4)
+    phrases = split_phrases(text, 50)
+    assert " ".join(phrases) == text  # no word lost, split or reordered
+    assert all(35 <= len(p) <= 65 for p in phrases)
+
+
+def test_split_phrases_joins_fragments_to_a_neighbour():
+    assert split_phrases(f"جی ہاں، {URDU[2]}") == [f"جی ہاں {URDU[2]}"]
+    assert split_phrases(f"{URDU[2]}، جی ہاں") == [f"{URDU[2]} جی ہاں"]
+
+
+def test_split_phrases_keeps_numbers_whole():
+    assert split_phrases("it weighs 3.5 kilos and costs 1,200 rupees") == ["it weighs 3.5 kilos and costs 1,200 rupees"]
+
+
+def test_split_phrases_handles_text_without_words_and_unbreakable_words():
+    assert split_phrases(" \n ... ۔ ") == []
+    assert split_phrases("a" * 200) == ["a" * 200]

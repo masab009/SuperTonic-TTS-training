@@ -44,12 +44,14 @@ MODEL_REPO="${MODEL_REPO:-Supertone/supertonic-3}"
 MODEL_DIR="${MODEL_DIR:-$REPO_PARENT/supertonic-3}"
 CONFIG="${CONFIG-$MODEL_DIR/onnx/tts.json}"    # set CONFIG= (empty) for the paper's smaller 44M config
 RUNS="${RUNS:-$REPO_PARENT/runs}"
+RUN_TAG="${RUN_TAG:-}"   # e.g. v2: stage 1-3 and samples go to ae_finetune_v2/... so an earlier run stays untouched
+SUFFIX="${RUN_TAG:+_$RUN_TAG}"
 PORTED="$RUNS/ported"
-AE_DIR="$RUNS/ae_$MODE"
-TTL_DIR="$RUNS/ttl_$MODE"
-DP_DIR="$RUNS/dp_$MODE"
+AE_DIR="$RUNS/ae_$MODE$SUFFIX"
+TTL_DIR="$RUNS/ttl_$MODE$SUFFIX"
+DP_DIR="$RUNS/dp_$MODE$SUFFIX"
 TOKENIZER="$RUNS/tokenizer_${LANG_CODE}_${MODE}.json"
-SAMPLES="$RUNS/samples_$MODE"
+SAMPLES="$RUNS/samples_$MODE$SUFFIX"
 
 # --- compute ---
 NUM_WORKERS="${NUM_WORKERS:-8}"
@@ -63,6 +65,8 @@ else
   S1_STEPS="${S1_STEPS:-1500000}"; S2_STEPS="${S2_STEPS:-700000}"; S3_STEPS="${S3_STEPS:-3000}"
 fi
 S1_BATCH="${S1_BATCH:-32}"
+S1_CONTINUE_FROM="${S1_CONTINUE_FROM:-}"   # e.g. $RUNS/ae_finetune/ckpt_final.pt: keep training a finished stage 1 in $AE_DIR
+S1_BAND_LIMIT_HZ="${S1_BAND_LIMIT_HZ:-}"   # e.g. 16000 for data with nothing above 16 kHz (MP3-sourced)
 S1_CKPT_EVERY="${S1_CKPT_EVERY:-2000}"
 S2_BATCH_SECONDS="${S2_BATCH_SECONDS:-120}"   # padded seconds of audio per step (x n_batch_expand=6 inside)
 S2_MAX_BATCH="${S2_MAX_BATCH:-48}"
@@ -134,7 +138,9 @@ stage_stage1() {
     require "$PORTED/autoencoder_ported.pt" port
     init=(--init_ckpt "$PORTED/autoencoder_ported.pt" --freeze_decoder)
   fi
-  log "stage 1 (speech autoencoder, $MODE): $S1_STEPS steps -> $AE_DIR"
+  if [[ -n "$S1_CONTINUE_FROM" ]]; then require "$S1_CONTINUE_FROM" stage1; init+=(--continue_from "$S1_CONTINUE_FROM"); fi
+  if [[ -n "$S1_BAND_LIMIT_HZ" ]]; then init+=(--band_limit_hz "$S1_BAND_LIMIT_HZ"); fi
+  log "stage 1 (speech autoencoder, $MODE): $S1_STEPS steps -> $AE_DIR${S1_CONTINUE_FROM:+ (continuing $S1_CONTINUE_FROM)}${S1_BAND_LIMIT_HZ:+, band limit $S1_BAND_LIMIT_HZ Hz}"
   "$PY" -m training.train_autoencoder --filelist "$DATA_DIR/train.txt" --root_dir "$DATA_DIR" \
     --out_dir "$AE_DIR" ${CONFIG_ARGS[@]+"${CONFIG_ARGS[@]}"} ${init[@]+"${init[@]}"} --resume auto \
     --iters "$S1_STEPS" --batch_size "$S1_BATCH" --ckpt_every "$S1_CKPT_EVERY" --keep_last "$KEEP_LAST" \

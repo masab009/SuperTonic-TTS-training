@@ -104,6 +104,23 @@ def test_resume_auto_and_prune(tmp_path):
     assert torch.load(tmp_path / "ckpt_10000.pt")["step"] == 10000
 
 
+def test_resume_auto_falls_back_to_continue_from(tmp_path):
+    prev = tmp_path / "ae_finetune" / "ckpt_final.pt"
+    prev.parent.mkdir()
+    atomic_save({"step": 30000}, prev)
+    new = tmp_path / "ae_finetune_v2"
+    new.mkdir()
+    # empty new run dir: continue the earlier run's final checkpoint
+    assert resolve_resume("auto", new, fallback=str(prev)) == str(prev)
+    # once the new run has its own checkpoint, an interrupted run resumes from that instead
+    atomic_save({"step": 32000}, new / "ckpt_32000.pt")
+    assert resolve_resume("auto", new, fallback=str(prev)).endswith("ckpt_32000.pt")
+    # an explicit --resume path still wins, and a missing fallback is an error, not a silent fresh start
+    assert resolve_resume("x.pt", new, fallback=str(prev)) == "x.pt"
+    with pytest.raises(FileNotFoundError):
+        resolve_resume("auto", tmp_path / "empty", fallback=str(tmp_path / "missing.pt"))
+
+
 def test_train_logger_writes_jsonl_and_progress(tmp_path):
     logger = TrainLogger(tmp_path, "stage-x", total_iters=100, start_step=0)
     logger.log(10, loss=0.5)
@@ -191,6 +208,14 @@ def test_prepare_data_cli_end_to_end(tmp_path):
 
     # second run is a no-op unless --overwrite
     res = subprocess.run(cmd, check=True, cwd=REPO_PARENT, capture_output=True, text=True)
+    assert "already exists" in res.stdout
+
+    # ...but different export settings (a smoke export followed by the full run) force a rebuild
+    wider = [*cmd[:-4], "--max_seconds", "3.5", "--workers", "1"]
+    res = subprocess.run(wider, check=True, cwd=REPO_PARENT, capture_output=True, text=True)
+    assert "different settings (max_seconds); rebuilding" in res.stdout
+    assert [e[1] for e in load_filelist(str(out / "train.txt"))] == ["پہلا جملہ ہے۔", "لمبا جملہ", "ٹھیک ہے"]
+    res = subprocess.run(wider, check=True, cwd=REPO_PARENT, capture_output=True, text=True)
     assert "already exists" in res.stdout
 
 

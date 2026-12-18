@@ -42,13 +42,20 @@ def step_checkpoints(out_dir: str | Path) -> list[tuple[int, Path]]:
     return sorted(found)
 
 
-def resolve_resume(resume: str | None, out_dir: str | Path) -> str | None:
-    """`--resume auto` -> newest ckpt_<step>.pt in out_dir (None if there is none, so
-    the run starts fresh). Any other value is returned unchanged."""
+def resolve_resume(resume: str | None, out_dir: str | Path, fallback: str | None = None) -> str | None:
+    """`--resume auto` -> newest ckpt_<step>.pt in out_dir; if there is none, `fallback`
+    (e.g. a finished run's ckpt_final.pt to keep training it in a new out_dir), else None
+    so the run starts fresh. Any other value is returned unchanged."""
     if resume != "auto":
         return resume
     ckpts = step_checkpoints(out_dir)
-    return str(ckpts[-1][1]) if ckpts else None
+    if ckpts:
+        return str(ckpts[-1][1])
+    if fallback:
+        if not Path(fallback).is_file():
+            raise FileNotFoundError(f"checkpoint to continue from does not exist: {fallback}")
+        return str(fallback)
+    return None
 
 
 def already_finished(resume: str | None, out_dir: str | Path) -> bool:

@@ -203,14 +203,39 @@ def resolve_shards(args) -> list[str]:
     return files
 
 
+_EXPORT_KEYS = (
+    "hf_repo", "hf_pattern", "hf_revision", "local_glob", "max_shards", "audio_column", "text_column",
+    "lang", "target_sr", "min_seconds", "max_seconds", "max_items",
+)
+
+
+def export_settings(args) -> dict:
+    """Everything that decides which utterances end up in the filelist."""
+    return {k: getattr(args, k) for k in _EXPORT_KEYS}
+
+
+def previous_export_settings(out_dir: Path, name: str):
+    stats = out_dir / f"{name}_stats.json"
+    try:
+        return json.loads(stats.read_text(encoding="utf-8")).get("export_settings")
+    except (OSError, ValueError):
+        return None
+
+
 def main():
     args = parse_args()
     out_dir = Path(args.out_dir)
     filelist = out_dir / f"{args.name}.txt"
+    settings = export_settings(args)
     if filelist.exists() and not args.overwrite:
-        n = sum(1 for line in filelist.read_text(encoding="utf-8").splitlines() if line.strip())
-        print(f"{filelist} already exists ({n} utterances); pass --overwrite to rebuild.")
-        return
+        previous = previous_export_settings(out_dir, args.name)
+        if previous == settings:
+            n = sum(1 for line in filelist.read_text(encoding="utf-8").splitlines() if line.strip())
+            print(f"{filelist} already exists ({n} utterances); pass --overwrite to rebuild.")
+            return
+        # e.g. a 2-shard smoke export left on the runtime's disk before the full run
+        changed = sorted(k for k in settings if (previous or {}).get(k) != settings[k])
+        print(f"{filelist} was exported with different settings ({', '.join(changed)}); rebuilding.", flush=True)
     (out_dir / "wavs" / args.name).mkdir(parents=True, exist_ok=True)
 
     shards = resolve_shards(args)
@@ -249,6 +274,7 @@ def main():
         "skipped": {k: v for k, v in stats.items() if k.startswith("skipped")},
         "lang": args.lang,
         "sample_rate": args.target_sr,
+        "export_settings": settings,
         "characters": {
             f"U+{ord(ch):04X} {unicodedata.name(ch, '?')}": n for ch, n in chars.most_common()
         },

@@ -1,5 +1,7 @@
 # SupertonicTTS training code
 
+**Want to train a voice? Start with the [training guide](#training-guide).**
+
 A from-scratch PyTorch training pipeline for [SupertonicTTS](https://arxiv.org/abs/2503.23108)
 (Kim et al., Supertone Inc.), reconstructed from:
 
@@ -17,6 +19,160 @@ No pretrained weights ship with this repo — the public release only ships ONNX
 inference graphs, not PyTorch training checkpoints. `port_onnx_weights.py` recovers
 what *can* be recovered from those graphs (see "Weight porting" below); the rest is a
 full reimplementation trained from scratch.
+
+## Training guide
+
+This trains a text-to-speech model by fine-tuning Supertone's public Supertonic 3 weights on
+your language. The default setup trains Urdu on
+[UrduTTS](https://huggingface.co/datasets/kaab4321/UrduTTS) (64 h), so you can run it as is first
+and switch to your own data later.
+
+Pick one:
+
+- [Option A: Google Colab](#option-a-google-colab-easiest) (easiest, nothing to install)
+- [Option B: your own Linux machine](#option-b-your-own-machine) with an NVIDIA GPU
+
+### Option A: Google Colab (easiest)
+
+[![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/masab009/SuperTonic-TTS-training/blob/main/colab/SuperTonic_TTS_Colab.ipynb)
+
+You need a Google account, about 8 GB free on Google Drive, and a GPU runtime. We used an L4,
+which needs paid Colab credits.
+
+1. Open the notebook with the button above and save your own copy (*File > Save a copy in Drive*).
+2. Choose the GPU: *Runtime > Change runtime type > L4 GPU*.
+3. **Do a quick test first.** In cell 1, tick `SMOKE_TEST`, then *Runtime > Run all*. Allow Google
+   Drive access when asked. This runs every stage for a few hundred steps to show that everything
+   works. The audio will be noise; that is expected.
+4. Untick `SMOKE_TEST` and choose *Runtime > Run all* again. This is the real training.
+5. When cell 9 finishes, compare `recon_A_copysynth.wav` with `original.wav`. You should clearly hear
+   the same sentence, only less crisp. If it is noise or buzzing, stop: the later stages can't fix it.
+6. The finished voice plays in cell 13.
+
+**If Colab disconnects,** reconnect and choose *Runtime > Run all* again. Training continues from
+the last checkpoint on your Drive. **When it is done,** use *Runtime > Disconnect and delete
+runtime*, or Colab keeps charging credits.
+
+How long it takes on an L4 with the default settings, from the speeds we measured:
+
+| Stage | What it learns | Steps | Time |
+|---|---|---|---|
+| 1 | Turning audio into a compact code and back | 150,000 | about 6.5 h |
+| 2 | Turning text into that code | 60,000 | about 4 h |
+| 3 | How long each sentence should last | 3,000 | about 10 min |
+
+That works out to about 30 Colab compute units, at the 2.7 units per hour Colab showed for an L4
+in December 2026.
+
+### Option B: your own machine
+
+Run these from an empty folder. The repo must be cloned into a folder named `training`.
+
+```bash
+git clone https://github.com/masab009/SuperTonic-TTS-training.git training
+pip install -r training/requirements-port.txt
+```
+
+Quick test of every stage (about a 2 GB download, a few hundred steps):
+
+```bash
+RUNS=runs_smoke DATA_DIR=data/smoke TRAIN_SHARDS=2 S1_STEPS=300 S2_STEPS=300 S3_STEPS=100 \
+  bash training/scripts/train_pipeline.sh all
+```
+
+Real training, with the same settings as the notebook (about 20 GB download):
+
+```bash
+S1_STEPS=150000 S1_BAND_LIMIT_HZ=16000 S2_BATCH_SECONDS=80 \
+  bash training/scripts/train_pipeline.sh all
+```
+
+Run the same command again to continue after an interruption. To see how far it is:
+
+```bash
+bash training/scripts/train_pipeline.sh status
+```
+
+On a GPU without bf16 support, add `PRECISION=fp32`.
+
+### Use your own data
+
+You need recordings and their exact transcripts. Clean audio with one speaker per clip, 2 to 15
+seconds long, works best. Check these before a long run:
+
+- Transcripts match the audio word for word. Wrong text teaches wrong speech.
+- `LANG_CODE` is in `AVAILABLE_LANGS` in `text.py`. Add your code there if it is missing.
+- The recordings are really high quality. A 44.1 kHz file made from a 16 kHz one still sounds like
+  16 kHz. If yours have nothing above some frequency, set `S1_BAND_LIMIT_HZ` to it. Otherwise turn
+  it off (`0` in the notebook; leave it out on your own machine).
+
+**A dataset on Hugging Face** (Arrow or Parquet files): set these in cell 1 of the notebook, or as
+environment variables in front of the Option B command.
+
+| Setting | Meaning | Default |
+|---|---|---|
+| `HF_DATASET` | dataset name | `kaab4321/UrduTTS` |
+| `HF_TRAIN_PATTERN` | files to train on | `train/*.arrow` |
+| `HF_EVAL_PATTERN` | files to take 64 test clips from; must not overlap with the training files | `eval/*.arrow` |
+| `TEXT_COLUMN` | column with the transcript | `transcription` |
+| `LANG_CODE` | language code | `ur` |
+
+The audio column must be called `audio`, or set `AUDIO_COLUMN` (environment variable only).
+
+**Your own audio files** (Option B): make a folder with `train.txt`, `eval.txt` and the audio. Each
+line is `path|transcript|language`, with the path relative to that folder:
+
+```
+wavs/clip_0001.wav|آج موسم بہت اچھا ہے|ur
+```
+
+Put a few clips that are not in `train.txt` into `eval.txt` (at least 6). Then run every stage
+except `data`:
+
+```bash
+DATA_DIR=/path/to/folder S1_STEPS=150000 \
+  bash training/scripts/train_pipeline.sh model port tokenizer stage1 recon stage2 eval stage3 synth
+```
+
+Clips longer than 15 seconds are cut off while their text is not, which harms training. Split them,
+or raise `MAX_AUDIO_SECONDS`.
+
+### Make it speak
+
+Put your text in `say.txt` and choose a short clip of the voice to use, for example one from your
+test clips:
+
+```bash
+export RUNS=runs MODEL_DIR=supertonic-3
+python -m training.synthesize --text_file say.txt --lang ur --ref_wav voice.wav \
+  --config $MODEL_DIR/onnx/tts.json --tokenizer $RUNS/tokenizer_ur_finetune.json \
+  --autoencoder_ckpt $RUNS/ae_finetune/ckpt_final.pt --ttl_ckpt $RUNS/ttl_finetune/ckpt_final.pt \
+  --dp_ckpt $RUNS/dp_finetune/ckpt_final.pt --peak_normalize --out_wav out.wav
+```
+
+In Colab, run it in a new cell that starts with `%%bash` and `cd /content/code`, leave out the
+`export` line (the notebook has already set both), and use full paths for your files. Long text is
+split into phrases for you; see [Synthesis](#synthesis).
+
+### If something goes wrong
+
+| Problem | What to do |
+|---|---|
+| `No GPU` in cell 2 | *Runtime > Change runtime type*, pick a GPU, run all again |
+| Out of memory in stage 1 | Lower `S1_BATCH` (Colab: in cell 2) |
+| Out of memory in stage 2 | Lower `S2_BATCH_SECONDS` (Colab: in cell 2) |
+| Only buzzing or noise after the real training | Check `recon_A_copysynth.wav`. If that is noise too, stage 1 needs more steps |
+| Copy sounds fine but the words are wrong | Check the transcripts, then train stage 2 for longer |
+| `missing ... run the '...' stage first` | Run the stage it names |
+| You changed settings but a stage is skipped | It already has a `ckpt_final.pt`. Set `RUN_TAG=v2` to train into new folders |
+
+### Before you share or sell a model
+
+UrduTTS is licensed CC BY-NC 4.0 (non-commercial), and Supertonic 3 has its own
+[OpenRAIL licence](https://huggingface.co/Supertone/supertonic-3). Check both, and the licence of
+any data you add. Only clone a voice with the speaker's permission.
+
+The rest of this README explains how the pipeline works in detail.
 
 ## Three training stages, matching the paper's three modules
 
@@ -49,8 +205,8 @@ Stages: `data` (download + export a Hugging Face dataset, default
 setting is an environment variable with a default; see the top of the script.
 
 **Colab:** `colab/SuperTonic_TTS_Colab.ipynb` drives the same script. It mounts Google Drive,
-takes the code from the newest `code/supertonic_training*.tar.gz` under its `DRIVE_ROOT` (or a
-GitHub clone), exports the dataset to the runtime's local disk, writes checkpoints, logs and
+clones this repo (or, with `CODE_SOURCE = "drive"`, takes the newest
+`code/supertonic_training*.tar.gz` under its `DRIVE_ROOT`), exports the dataset to the runtime's local disk, writes checkpoints, logs and
 samples to `DRIVE_ROOT/runs`, and sizes batches to the GPU it gets. After a disconnect, *Run
 all* picks up where training stopped. Each run directory also gets `progress.txt` (latest
 status line) and `train_log.jsonl`, so a run can be watched from Drive alone.
@@ -90,6 +246,13 @@ python -m training.prepare_data --hf_repo kaab4321/UrduTTS --hf_pattern "train/*
 - `--max_batch_seconds S` (stages 2/3): length-bucketed batches holding up to S seconds of padded
   audio each, capped at `--batch_size` clips. With mean-5.7 s clips and a 15 s maximum, random
   fixed-size batches spend most of each step on padding.
+
+Stage 1 only:
+
+- `--band_limit_hz HZ` (`S1_BAND_LIMIT_HZ`): ignore everything above this frequency in every loss,
+  for recordings that have nothing there (e.g. 16000 for MP3-sourced audio).
+- `--continue_from CKPT` (`S1_CONTINUE_FROM`, with `RUN_TAG` for the new folder names): keep training
+  a finished stage 1 in a new run directory, with its step count, optimizers and discriminators.
 
 ### Quickstart (training a fresh model from scratch)
 
@@ -212,6 +375,12 @@ Use `--text_file` (not `--text`) for non-Latin/RTL scripts to dodge shell-quotin
 `--dp_ckpt` and pass `--duration_seconds N` to bypass the duration predictor (handy before stage
 3 exists, or to A/B a known length). `--peak_normalize` because the decoder reconstructs quiet.
 
+Long text is synthesized phrase by phrase and joined with short pauses (`--pause_seconds`, default
+0.25), because in one pass the model rushes it: few training clips are longer than 10 s. Phrases are
+about `--phrase_chars` characters (default 50) and end at punctuation or line breaks where there are
+any, otherwise between words, so add commas or line breaks where you want the pauses. The
+punctuation itself is not passed to the model. `--phrase_chars 0` turns this off.
+
 ### Tracking progress objectively
 
 Flow-matching loss barely moves and doesn't reflect intelligibility. Use
@@ -303,14 +472,15 @@ Notes:
   base-letter + combining-mark sequences that may already be covered without adding
   a new id at all.
 
-### Smoke-tested, not benchmarked
+### What has been tested
 
 This exact port → fine-tune sequence (all three stages, `--init_ckpt`, `--freeze_decoder`,
 `--resume`) has been run end-to-end against the real `supertonic-3-model/onnx` release on
 a handful of real utterances for a few hundred steps, confirmed to produce finite losses,
 saveable/resumable checkpoints, and a valid Euler-sampled synthesis through the ported
-vocoder. It has **not** been trained to convergence or evaluated for audio quality — that
-depends entirely on the language and dataset you fine-tune with.
+vocoder. It has also been trained on 64 h of Urdu (UrduTTS) on a Colab L4 in two full runs, the
+second continuing the first one's stage 1. The speech was judged by ear and with the metrics above on six held-out sentences only; there has been
+no formal listening test, and results depend on your language and dataset.
 
 ## Weight porting (`port_onnx_weights.py`)
 

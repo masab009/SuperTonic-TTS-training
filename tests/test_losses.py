@@ -5,6 +5,7 @@ from training.losses import (
     discriminator_lsgan_loss,
     feature_matching_loss,
     generator_lsgan_loss,
+    lowpass_fft,
 )
 
 
@@ -51,3 +52,35 @@ def test_feature_matching_loss_detaches_real():
     loss.backward()
     assert fake[0][0].grad is not None
     assert real[0][0].grad is None  # real branch is detached inside the loss
+
+
+def _tone(freq, sr=8000, n=8000):
+    # float64 phase: in float32, 2*pi*f*t loses precision and smears the tone into neighbouring bins
+    t = torch.arange(n, dtype=torch.float64) / sr
+    return torch.sin(2 * torch.pi * freq * t).unsqueeze(0).float()
+
+
+def test_lowpass_fft_removes_only_content_above_cutoff():
+    sr = 8000
+    low, high = _tone(500, sr), _tone(3000, sr)
+    out = lowpass_fft(low + high, sr, 2000)
+    assert out.shape == low.shape
+    assert torch.allclose(out, low, atol=1e-4)
+
+
+def test_lowpass_fft_passes_gradients():
+    x = torch.randn(2, 1024, requires_grad=True)
+    lowpass_fft(x, 8000, 2000).pow(2).sum().backward()
+    assert x.grad is not None and torch.isfinite(x.grad).all() and x.grad.abs().sum() > 0
+
+
+def test_mel_loss_f_max_ignores_content_above_it():
+    sr, cfg = 8000, ((256, 16), (512, 32))
+    base = _tone(500, sr)
+    with_hiss = base + 0.3 * _tone(3500, sr)
+    full = MultiResolutionMelLoss(sample_rate=sr, configs=cfg)
+    capped = MultiResolutionMelLoss(sample_rate=sr, configs=cfg, f_max=2500)
+    assert full(with_hiss, base).item() > 0.05
+    assert capped(with_hiss, base).item() < 0.01
+    # how stage 1 uses it: both sides low-passed, mel bands only up to the cutoff
+    assert capped(lowpass_fft(with_hiss, sr, 2500), lowpass_fft(base, sr, 2500)).item() < 1e-4

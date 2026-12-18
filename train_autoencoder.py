@@ -27,6 +27,7 @@ from training.losses import (
     discriminator_lsgan_loss,
     feature_matching_loss,
     generator_lsgan_loss,
+    lowpass_fft,
 )
 from training.modules.autoencoder import SpeechAutoencoder
 from training.modules.discriminators import MultiPeriodDiscriminator, MultiResolutionDiscriminator
@@ -62,6 +63,22 @@ def parse_args():
         default=None,
         help="full training-state checkpoint to continue an interrupted run, or 'auto' to pick the newest "
         "ckpt_<step>.pt in --out_dir (fresh start if there is none; skips the stage if ckpt_final.pt exists)",
+    )
+    p.add_argument(
+        "--continue_from",
+        default=None,
+        help="with --resume auto and no checkpoint in --out_dir yet: continue this full training-state "
+        "checkpoint (e.g. an earlier run's ckpt_final.pt) into --out_dir, keeping its step count, "
+        "optimizers and discriminators, up to --iters",
+    )
+    p.add_argument(
+        "--band_limit_hz",
+        type=float,
+        default=None,
+        help="low-pass both the target and the output at this frequency before every loss (mel, "
+        "adversarial, feature matching), and spread the mel bands over 0..this frequency. For data "
+        "with nothing above it (e.g. 16000 for MP3-sourced audio), so training doesn't chase content "
+        "the target doesn't have.",
     )
     p.add_argument("--keep_last", type=int, default=3, help="keep only the newest N ckpt_<step>.pt (0 = keep all)")
     p.add_argument("--precision", choices=["fp32", "bf16"], default="fp32", help="bf16 autocast for G/D forward passes")
@@ -110,7 +127,7 @@ def main():
     if already_finished(args.resume, out_dir):
         print(f"{out_dir}/ckpt_final.pt exists; stage 1 already finished, skipping.")
         return
-    args.resume = resolve_resume(args.resume, out_dir)
+    args.resume = resolve_resume(args.resume, out_dir, fallback=args.continue_from)
     setup_torch(args.seed, cudnn_benchmark=True)  # fixed-length crops: autotuning pays off
 
     cfg = load_model_config(args.config)
@@ -131,7 +148,9 @@ def main():
     generator = SpeechAutoencoder(cfg.ae).to(device)
     mpd = MultiPeriodDiscriminator().to(device)
     mrd = MultiResolutionDiscriminator().to(device)
-    mel_loss_fn = MultiResolutionMelLoss(cfg.ae.sample_rate).to(device)
+    mel_loss_fn = MultiResolutionMelLoss(cfg.ae.sample_rate, f_max=args.band_limit_hz).to(device)
+    if args.band_limit_hz:
+        print(f"band limit: target and output low-passed at {args.band_limit_hz:.0f} Hz before every loss")
 
     step = 0
     if args.resume:
@@ -189,6 +208,9 @@ def main():
         recon = recon.float()
         min_len = min(wav.shape[-1], recon.shape[-1])
         wav, recon = wav[..., :min_len], recon[..., :min_len]
+        if args.band_limit_hz:
+            wav = lowpass_fft(wav, cfg.ae.sample_rate, args.band_limit_hz)
+            recon = lowpass_fft(recon, cfg.ae.sample_rate, args.band_limit_hz)
 
         # --- discriminator step ---
         with autocast(device, args.precision):

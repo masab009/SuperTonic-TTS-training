@@ -30,6 +30,42 @@ def normalize_text(text: str, lang: str) -> str:
     return f"<{lang}>{text}</{lang}>"
 
 
+# Where a phrase may end: line breaks, Urdu/Arabic punctuation anywhere, other punctuation
+# only before a space or the end of the text (so "3.5" stays whole).
+_PHRASE_BREAK = re.compile(r"\n+|[۔؟،؛…]+|[.!?;:,]+(?=\s|$)")
+
+
+def split_phrases(text: str, target_chars: int = 50) -> list[str]:
+    """Splits long text into phrases of roughly `target_chars`, to synthesize one at a time.
+
+    Breaks at line breaks and punctuation first. Phrases under 0.4x the target join a
+    neighbour; phrases over 1.4x are cut between words into pieces of similar length. The
+    punctuation at a break is dropped: it marks where to pause, and the UrduTTS transcripts
+    the model was fine-tuned on have almost none.
+    """
+    min_chars, max_chars = 0.4 * target_chars, 1.4 * target_chars
+    merged: list[str] = []
+    for piece in _PHRASE_BREAK.split(text):
+        piece = " ".join(piece.split())
+        if not any(c.isalnum() for c in piece):
+            continue
+        if merged and min(len(merged[-1]), len(piece)) < min_chars and len(merged[-1]) + 1 + len(piece) <= max_chars:
+            merged[-1] += " " + piece
+        else:
+            merged.append(piece)
+
+    phrases: list[str] = []
+    for piece in merged:
+        spaces = [i for i, c in enumerate(piece) if c == " "]
+        if len(piece) <= max_chars or not spaces:
+            phrases.append(piece)
+            continue
+        n = max(2, round(len(piece) / target_chars))
+        cuts = sorted({min(spaces, key=lambda s: abs(s - k * len(piece) / n)) for k in range(1, n)})
+        phrases += [piece[a:b].strip() for a, b in zip([0, *cuts], [*cuts, len(piece)])]
+    return phrases
+
+
 @dataclass
 class CharTokenizer:
     """Maps characters (by Unicode code point) to contiguous ids. `PAD` is always id 0."""

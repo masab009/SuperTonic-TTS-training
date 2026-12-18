@@ -1,3 +1,6 @@
 torch>=2.1
 torchaudio>=2.1
 soundfile>=0.12
+numpy
+pyarrow>=14
+huggingface_hub>=0.23
